@@ -3106,3 +3106,176 @@ test('原文存储：显式零保留期仍支持永久读取且缺省结构字�
     text: '永久保留的消息', time: 1780000000, isCommand: false, contentHash: '',
   }])
 })
+
+/* ================= 批量 mGet 读取与降级契约 ================= */
+
+class SpyBatchMockRedis extends MockRedis {
+  constructor({ supportMGet = true } = {}) {
+    super()
+    this.getCalls = []
+    this.mGetCalls = []
+    if (!supportMGet) {
+      this.mGet = undefined
+    }
+  }
+
+  async get(k) {
+    this.getCalls.push(k)
+    return super.get(k)
+  }
+
+  async mGet(keys) {
+    this.mGetCalls.push([...keys])
+    // 直接读内存 Map，避免委托给 this.get 干扰“不触发逐条 get”的统计
+    return keys.map(k => {
+      const v = this.data.get(k)
+      return typeof v === 'string' ? v : null
+    })
+  }
+}
+
+async function seedMemoryItem(redis, mem, { idxScope, idxOwner, idxGroup, grpGroup } = {}) {
+  await redis.set(`CHATGPT:MEMORY:V2:item:${mem.id}`, JSON.stringify(mem))
+  if (idxScope) {
+    await redis.sAdd(`CHATGPT:MEMORY:V2:idx:${idxScope}:${idxOwner}:${idxGroup || '-'}`, mem.id)
+  }
+  if (grpGroup) {
+    await redis.sAdd(`CHATGPT:MEMORY:V2:grp:${grpGroup}`, mem.id)
+  }
+}
+
+test('MemoryStore 批量读取：空索引不调用 mGet/get，重复 ID 与空值被过滤去重', async () => {
+  const redis = new SpyBatchMockRedis()
+  const store = new MemoryStore(redis)
+
+  // 空索引：不触发 mGet 也不触发 get
+  assert.deepEqual(await store.listRecallCandidates('u_empty', 'g_empty'), [])
+  assert.deepEqual(await store.listUserGroupByGroup('g_empty'), [])
+  assert.equal(redis.mGetCalls.length, 0)
+  assert.equal(redis.getCalls.length, 0)
+
+  // 同一 ID 在 user 与 user_group 索引中重复出现 + 混入空值时只查一次
+  const mem = {
+    id: 'm_dup_1', scope: 'user', ownerId: 'u_dup', groupId: '',
+    kind: 'preference', factKey: 'pref.tea', factValue: 'oolong',
+    text: '喜欢乌龙茶', status: 'active', validTo: 0,
+  }
+  await seedMemoryItem(redis, mem, { idxScope: 'user', idxOwner: 'u_dup', idxGroup: '' })
+  await redis.sAdd('CHATGPT:MEMORY:V2:idx:user_group:u_dup:g_dup', 'm_dup_1', '')
+
+  const res = await store.listRecallCandidates('u_dup', 'g_dup')
+  assert.equal(res.length, 1)
+  assert.equal(res[0].id, 'm_dup_1')
+  assert.equal(redis.getCalls.length, 0)
+  assert.deepEqual(redis.mGetCalls, [['CHATGPT:MEMORY:V2:item:m_dup_1']])
+})
+
+test('MemoryStore 批量读取：200 条整批单次 mGet、201 条跨批分片且不触发逐条 get', async () => {
+  // 200 条整批（listUserGroupByGroup）
+  const redis200 = new SpyBatchMockRedis()
+  const store200 = new MemoryStore(redis200)
+  for (let i = 0; i < 200; i++) {
+    await seedMemoryItem(redis200, {
+      id: `m200_${i}`, scope: 'user_group', ownerId: `u_${i}`, groupId: 'g200',
+      kind: 'preference', factKey: `pref.k${i}`, factValue: `v${i}`,
+      text: `事实 ${i}`, status: 'active', validTo: 0,
+    }, { grpGroup: 'g200' })
+  }
+  const list200 = await store200.listUserGroupByGroup('g200')
+  assert.equal(list200.length, 200)
+  assert.equal(redis200.getCalls.length, 0)
+  assert.equal(redis200.mGetCalls.length, 1)
+  assert.equal(redis200.mGetCalls[0].length, 200)
+
+  // 201 条跨批分片（listRecallCandidates）
+  const redis201 = new SpyBatchMockRedis()
+  const store201 = new MemoryStore(redis201)
+  for (let i = 0; i < 201; i++) {
+    await seedMemoryItem(redis201, {
+      id: `m201_${i}`, scope: 'user', ownerId: 'u201', groupId: '',
+      kind: 'preference', factKey: `pref.k${i}`, factValue: `v${i}`,
+      text: `跨批事实 ${i}`, status: 'active', validTo: 0,
+    }, { idxScope: 'user', idxOwner: 'u201', idxGroup: '' })
+  }
+  const list201 = await store201.listRecallCandidates('u201', 'g201')
+  assert.equal(list201.length, 201)
+  assert.equal(redis201.getCalls.length, 0)
+  assert.equal(redis201.mGetCalls.length, 2)
+  assert.deepEqual(redis201.mGetCalls.map(batch => batch.length), [200, 1])
+})
+
+test('MemoryStore 批量读取：静默跳过 null 与损坏 JSON，保持 active/有效期/作用域过滤；无 mGet 时降级逐条 get 结果一致', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const setupFixture = async (redis) => {
+    // 有效 user
+    await seedMemoryItem(redis, {
+      id: 'm_user_ok', scope: 'user', ownerId: 'u1', groupId: '',
+      kind: 'identity', factKey: 'profile.city', factValue: 'shanghai',
+      text: '在上海工作', status: 'active', validTo: 0,
+    }, { idxScope: 'user', idxOwner: 'u1', idxGroup: '' })
+    // 已过期 user
+    await seedMemoryItem(redis, {
+      id: 'm_user_expired', scope: 'user', ownerId: 'u1', groupId: '',
+      kind: 'plan', factKey: 'plan.trip', factValue: 'old',
+      text: '已过期计划', status: 'active', validTo: now - 60,
+    }, { idxScope: 'user', idxOwner: 'u1', idxGroup: '' })
+    // 已归档 user
+    await seedMemoryItem(redis, {
+      id: 'm_user_archived', scope: 'user', ownerId: 'u1', groupId: '',
+      kind: 'preference', factKey: 'pref.old', factValue: 'x',
+      text: '已归档事实', status: 'archived', validTo: 0,
+    }, { idxScope: 'user', idxOwner: 'u1', idxGroup: '' })
+    // 有效 user_group
+    await seedMemoryItem(redis, {
+      id: 'm_ug_ok', scope: 'user_group', ownerId: 'u1', groupId: 'g1',
+      kind: 'preference', factKey: 'pref.game', factValue: 'chess',
+      text: '本群爱下棋', status: 'active', validTo: now + 3600,
+    }, { idxScope: 'user_group', idxOwner: 'u1', idxGroup: 'g1', grpGroup: 'g1' })
+    // 有效 group（也在 grp:g1 中，listUserGroupByGroup 须按 scope 过滤掉）
+    await seedMemoryItem(redis, {
+      id: 'm_grp_ok', scope: 'group', ownerId: 'g1', groupId: 'g1',
+      kind: 'group_rule', factKey: 'group.rule', factValue: 'polite',
+      text: '群规友善交流', status: 'active', validTo: 0,
+    }, { idxScope: 'group', idxOwner: 'g1', idxGroup: 'g1', grpGroup: 'g1' })
+    // null（悬空索引）、损坏 JSON 以及非对象合法 JSON（"null" / 原始值）
+    await redis.sAdd('CHATGPT:MEMORY:V2:idx:user:u1:-', 'm_missing', 'm_corrupt', 'm_json_null', 'm_json_prim')
+    await redis.sAdd('CHATGPT:MEMORY:V2:grp:g1', 'm_missing', 'm_corrupt', 'm_json_null', 'm_json_prim')
+    await redis.set('CHATGPT:MEMORY:V2:item:m_corrupt', '{bad-json')
+    await redis.set('CHATGPT:MEMORY:V2:item:m_json_null', 'null')
+    await redis.set('CHATGPT:MEMORY:V2:item:m_json_prim', '123')
+  }
+
+  const batchRedis = new SpyBatchMockRedis({ supportMGet: true })
+  const fallbackRedis = new SpyBatchMockRedis({ supportMGet: false })
+  const badMGetRedis = new SpyBatchMockRedis({ supportMGet: true })
+  badMGetRedis.mGet = async (keys) => {
+    badMGetRedis.mGetCalls.push([...keys])
+    return null
+  }
+  await setupFixture(batchRedis)
+  await setupFixture(fallbackRedis)
+  await setupFixture(badMGetRedis)
+
+  const batchStore = new MemoryStore(batchRedis)
+  const fallbackStore = new MemoryStore(fallbackRedis)
+  const badMGetStore = new MemoryStore(badMGetRedis)
+
+  const batchRecall = await batchStore.listRecallCandidates('u1', 'g1')
+  const fallbackRecall = await fallbackStore.listRecallCandidates('u1', 'g1')
+  const badMGetRecall = await badMGetStore.listRecallCandidates('u1', 'g1')
+  assert.deepEqual(batchRecall.map(m => m.id).sort(), ['m_grp_ok', 'm_ug_ok', 'm_user_ok'])
+  assert.deepEqual(fallbackRecall, batchRecall)
+  assert.deepEqual(badMGetRecall, batchRecall)
+  assert.equal(batchRedis.getCalls.length, 0)
+  assert.ok(batchRedis.mGetCalls.length >= 1)
+  assert.ok(fallbackRedis.getCalls.length >= 5)
+  assert.ok(badMGetRedis.getCalls.length >= 5)
+
+  const batchUg = await batchStore.listUserGroupByGroup('g1')
+  const fallbackUg = await fallbackStore.listUserGroupByGroup('g1')
+  const badMGetUg = await badMGetStore.listUserGroupByGroup('g1')
+  assert.deepEqual(batchUg.map(m => m.id), ['m_ug_ok'])
+  assert.deepEqual(fallbackUg, batchUg)
+  assert.deepEqual(badMGetUg, batchUg)
+  assert.equal(batchRedis.getCalls.length, 0)
+})

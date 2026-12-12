@@ -277,18 +277,20 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       return { role, parts: restored }
     })
 
-    // 尾部动态上下文按固定顺序（群聊记录→上下文注入→自主回复提示→引用图失败提示→时间上下文）
+    // 尾部动态上下文按固定顺序（群聊记录→本轮召回记忆→上下文注入→自主回复提示→引用图失败提示→时间上下文）
     // 统一在客户端层落位，避免协议旁路或主备切换时丢段，且在 ADR-0010 turnParts 回放之后作用于出站副本。
     const joinTailSegments = segments => segments
       .filter(s => typeof s === 'string' && s.trim())
       .join('\n\n')
     const replyChannelTailContext = joinTailSegments([
       opt.groupContext,
+      opt.memoryBlock,
       opt.autoReplyPrompt,
       opt.quotedImageFailureHint
     ])
     const plainTailContext = joinTailSegments([
       opt.groupContext,
+      opt.memoryBlock,
       opt.contextInjection,
       opt.autoReplyPrompt,
       opt.quotedImageFailureHint,

@@ -64,10 +64,19 @@ function wait(delayMs, signal) {
   })
 }
 
+const DEFAULT_BASE_RETRY_DELAY_MS = 2000
+
+function resolveRetryDelayMs(delayMs, retry) {
+  if (typeof delayMs === 'number' && Number.isFinite(delayMs) && delayMs >= 0) {
+    return delayMs
+  }
+  return DEFAULT_BASE_RETRY_DELAY_MS * 2 ** (retry - 1)
+}
+
 export async function fetchWithConnectionRetry(fetchFn, url, options = {}, retryOptions = {}) {
   const {
     maxRetries = 3,
-    delayMs = 60_000,
+    delayMs,
     onRetry
   } = retryOptions
 
@@ -76,13 +85,14 @@ export async function fetchWithConnectionRetry(fetchFn, url, options = {}, retry
     try {
       return await fetchFn(url, options)
     } catch (error) {
-      if (options.signal?.aborted || !isConnectionError(error) || retry >= maxRetries) {
+      if (options?.signal?.aborted || !isConnectionError(error) || retry >= maxRetries) {
         throw error
       }
 
       retry++
-      onRetry?.({ error, retry, maxRetries, delayMs, url })
-      await wait(delayMs, options.signal)
+      const currentDelayMs = resolveRetryDelayMs(delayMs, retry)
+      onRetry?.({ error, retry, maxRetries, delayMs: currentDelayMs, url })
+      await wait(currentDelayMs, options?.signal)
     }
   }
 }

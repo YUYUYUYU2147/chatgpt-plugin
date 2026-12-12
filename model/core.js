@@ -280,6 +280,7 @@ class Core {
 
   async sendWithProvider(prompt, conversation, use, e, opt, Config) {
     const { getMessageById, upsertMessage } = opt.history
+    const memoryBlock = typeof opt.memoryBlock === 'string' ? opt.memoryBlock.trim() : ''
     // 现实时间与对话时间线独立下传客户端尾部（不进入 systemPrompt，也不改写 prompt），
     // 同一轮主备重试复用同一份时间戳文本以保持前缀与行为一致。
     const timeContext = Config.getCurrentTime
@@ -374,7 +375,8 @@ class Core {
           conversationId: conversation.conversationId,
           max_tokens: Config.claudeApiMaxToken,
           temperature: Config.claudeApiTemperature,
-          ...(timeContext ? { timeContext } : {})
+          ...(timeContext ? { timeContext } : {}),
+          ...(memoryBlock ? { memoryBlock } : {})
         }
         let claudeTools = []
         if (opt.enableSmart) {
@@ -427,6 +429,9 @@ class Core {
         option.system = system
         const quoted = await collectQuotedImages(e, opt.prepared)
         applyQuotedMedias(option, quoted.medias)
+        if (quoted.medias.length > 0 && !promptForClaude) {
+          promptForClaude = '请描述这张图片'
+        }
         option.system = await finalizeTurnSystem(option.system, quoted.failed > 0)
         return await client.sendMessage(promptForClaude, option)
       }
@@ -523,6 +528,7 @@ class Core {
       }
       option.system = resolveTurnSystem(opt.prepared, system, false)
       if (groupContext) option.groupContext = groupContext
+      if (memoryBlock) option.memoryBlock = memoryBlock
       const contextInjection = await getContextInjection(opt.prepared, hooksConfig, conversation)
       if (contextInjection) option.contextInjection = contextInjection
       if (opt.groupAutoReply) option.autoReplyPrompt = groupAutoReplyPrompt
@@ -575,12 +581,13 @@ class Core {
       let isAdmin
       let sender
       let funcMap = {}
+      let promptForResponses = prompt
       if (opt.enableSmart) {
         isAdmin = ['admin', 'owner'].includes(e.sender.role)
         sender = e.sender.user_id
         const { funcMap: collectedFuncMap, promptAddition, systemAddition } = await collectTools(e, toolOptions)
         funcMap = collectedFuncMap
-        promptAddition && (prompt += promptAddition)
+        promptAddition && (promptForResponses += promptAddition)
         extraSystemMessage = systemAddition || ''
         instructions = await buildResponsesInstructions()
         completionParams.tools = Object.values(funcMap).map(({ function: definition }) => ({
@@ -592,7 +599,7 @@ class Core {
           strict: false
         }))
         if (Config.enableForceToolKeywords !== false && Array.isArray(Config.geminiForceToolKeywords)) {
-          const inputText = prompt || e.msg || ''
+          const inputText = promptForResponses || e.msg || ''
           if (Config.geminiForceToolKeywords.some(keyword => inputText.includes(keyword))) {
             completionParams.tool_choice = 'required'
           }
@@ -608,9 +615,15 @@ class Core {
         ]
       }
 
+      // ResponsesAPI 不写本地 Redis，仅在当轮局部出站 initialInput 前置召回记忆；
+      // 注：开启 responsesStore === true 时，previous_response_id 链由 OpenAI 服务端托管持久化。
+      const baseResponsesText = quotedMedias.length
+        ? (promptForResponses || '请描述这张图片')
+        : promptForResponses
+      const outboundResponsesText = [memoryBlock, baseResponsesText].filter(Boolean).join('\n\n')
       let initialInput = quotedMedias.length
-        ? buildResponsesInput(prompt || '请描述这张图片', quotedMedias)
-        : prompt
+        ? buildResponsesInput(outboundResponsesText, quotedMedias)
+        : outboundResponsesText
       const currentInput = Array.isArray(initialInput) ? initialInput : [{ role: 'user', content: initialInput }]
       if (!Config.responsesStore || !conversation.previousResponseId) initialInput = [...(conversation.messages || []).filter(m => ['user', 'assistant'].includes(m.role)), ...currentInput]
       instructions = await finalizeTurnSystem(instructions, quotedFailed)
@@ -755,6 +768,7 @@ class Core {
       option.systemMessage = system
       option.paimon_globalInnerOs = Config.paimon_globalInnerOs
       if (timeContext) option.timeContext = timeContext
+      if (memoryBlock) option.memoryBlock = memoryBlock
       if (conversation) {
         if (!conversation.conversationId) {
           conversation.conversationId = uuid()
@@ -772,6 +786,7 @@ class Core {
       if (opt.enableSmart) {
         let isAdmin = ['admin', 'owner'].includes(e.sender.role)
         let sender = e.sender.user_id
+        let promptForOpenAI = prompt
         const {
           funcMap,
           promptAddition,
@@ -780,7 +795,7 @@ class Core {
         if (!option.completionParams) {
           option.completionParams = {}
         }
-        promptAddition && (prompt += promptAddition)
+        promptAddition && (promptForOpenAI += promptAddition)
         systemAddition && (option.systemMessage += systemAddition)
         option.completionParams.tools = Object.keys(funcMap).map(k => ({
           type: "function",
@@ -795,7 +810,7 @@ class Core {
         try {
           // 强制调用工具 // 可能有用吧
           if (Config.enableForceToolKeywords !== false && Config.geminiForceToolKeywords && Array.isArray(Config.geminiForceToolKeywords)) {
-            let inputText = prompt || e.msg || "";
+            let inputText = promptForOpenAI || e.msg || "";
             if (Config.geminiForceToolKeywords.some(keyword => inputText.includes(keyword))) {
               // "required" 是 OpenAI 官方参数，意为强制模型必须调用 tools 里的至少一个工具
               option.completionParams.tool_choice = "required";
@@ -804,8 +819,8 @@ class Core {
 
           // 有引用图时重组为多模态数组；无图保持纯字符串
           let messageContent = quotedMedias.length
-            ? buildOpenAIContent(prompt || '请描述这张图片', quotedMedias)
-            : prompt;
+            ? buildOpenAIContent(promptForOpenAI || '请描述这张图片', quotedMedias)
+            : promptForOpenAI;
 
           msg = await sendOpenAI(messageContent, option)
 

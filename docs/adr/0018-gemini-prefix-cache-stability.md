@@ -5,7 +5,7 @@
 
 Gemini 隐式前缀缓存按 `thinking_config → tools → system_instruction → contents` 自上而下严格匹配，任一位置首字节变化即击穿其后全部缓存。为此我们确立三项反直觉但必要的稳定化约束：
 
-1. **动态段统一下沉至尾部动态上下文**：将群聊记录与群信息、普通 Gemini 的**上下文注入**、自主回复提示、**引用图**失败提示与时间上下文统一移出 `systemInstruction`，由客户端层按是否启用**回复通道协议**决定落位（开启协议写入末尾同步节点，普通 Gemini 或旁路模式附加到出站最后一条普通用户消息尾部，不落库 Redis）；同时移除普通 Gemini 工具回调轮对 `system` 头部的提示词拼接，改由既有最大**工具轮次**与 `toolMode = 'NONE'` 硬闸收尾。
+1. **动态段统一下沉至尾部动态上下文**：将群聊记录与群信息、本轮召回记忆、普通 Gemini 的**上下文注入**、自主回复提示、**引用图**失败提示与时间上下文统一移出 `systemInstruction` 与会话历史，由客户端层按是否启用**回复通道协议**决定落位（开启协议时将群聊记录与群信息、本轮召回记忆、自主回复提示、**引用图**失败提示按固定顺序 `groupContext → memoryBlock → autoReplyPrompt → quotedImageFailureHint` 写入末尾同步节点 `tail_context`，保留 `context_injection` 与 `time_context` 独立字段；普通 Gemini 或旁路模式按固定顺序 `groupContext → memoryBlock → contextInjection → autoReplyPrompt → quotedImageFailureHint → timeContext` 附加到出站最后一条普通用户消息尾部，不落库 Redis，且在工具回调轮保留同一份 `memoryBlock` 重新投影、既不清空也不重复叠加）；同时移除普通 Gemini 工具回调轮对 `system` 头部的提示词拼接，改由既有最大**工具轮次**与 `toolMode = 'NONE'` 硬闸收尾。
 2. **仅在开启「群组消息合并」的群聊中固定 `tools` 声明列表**：在合并群（`groupMerge: true`）中，把主人独占沙箱与 `KickOut`/`HandleMsg` 的**提问者闸**从工具声明注册层后移至**工具内自查**（执行层拒绝普通群友调用），避免主人与普通群友交替发言抖动 `tools` 列表击穿整群共享的**静态基线**与历史缓存；非合并群与私聊维持原注册层过滤不变。
 3. **历史裁剪改水位线分批裁剪**：触达历史条数或预算上限时一次性裁掉最早 25%（向下取偶数、至少 2 条，且保持 Gemini **工具调用**与**工具返回**成对完整），避免每轮逐条左移导致历史前缀每轮全量失配。
 

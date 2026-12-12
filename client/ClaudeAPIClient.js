@@ -143,7 +143,10 @@ export class ClaudeAPIClient extends BaseClient {
     if (opt.system) {
       body.system = opt.system
     }
-    const outboundMessages = appendTimeContextToClaudeMessages(messages, opt.timeContext)
+    const outboundMessages = appendTimeContextToClaudeMessages(
+      prependMemoryBlockToClaudeMessages(messages, opt.memoryBlock),
+      opt.timeContext
+    )
     body = Object.assign(body, {
       model: opt.model || this.model || 'claude-3-opus-20240229',
       max_tokens: opt.max_tokens || 65536,
@@ -419,4 +422,41 @@ export class ClaudeAPIClient extends BaseClient {
       toolMode = toolRoundCount >= maxToolRounds ? 'NONE' : 'AUTO'
     }
   }
+}
+
+function prependMemoryBlockToClaudeContent (content, memoryBlock) {
+  if (typeof content === 'string') {
+    return [memoryBlock, content].filter(Boolean).join('\n\n')
+  }
+  if (Array.isArray(content)) {
+    const next = structuredClone(content)
+    const firstText = next.find(part => part && part.type === 'text' && typeof part.text === 'string')
+    if (firstText) {
+      firstText.text = [memoryBlock, firstText.text].filter(Boolean).join('\n\n')
+    } else {
+      next.unshift({ type: 'text', text: memoryBlock })
+    }
+    return next
+  }
+  return content
+}
+
+function prependMemoryBlockToClaudeMessages (messages, memoryBlock) {
+  const normalized = typeof memoryBlock === 'string' ? memoryBlock.trim() : ''
+  if (!normalized || !Array.isArray(messages) || messages.length === 0) return messages
+  let targetIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg?.role === 'user' && !(Array.isArray(msg.content) && msg.content.some(block => block?.type === 'tool_result'))) {
+      targetIdx = i
+      break
+    }
+  }
+  if (targetIdx < 0) return messages
+  const next = messages.slice()
+  next[targetIdx] = {
+    ...messages[targetIdx],
+    content: prependMemoryBlockToClaudeContent(messages[targetIdx].content, normalized)
+  }
+  return next
 }

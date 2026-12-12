@@ -541,6 +541,49 @@ export class MemoryStore {
     try { return JSON.parse(raw) } catch { return null }
   }
 
+  /**
+   * 按记忆 ID 列表批量读取：先过滤空值并去重，每批最多 200 条走 redis.mGet；
+   * 对单条 null 或损坏 JSON 静默跳过（与 _getMemory 一致）；
+   * 若底层 redis 实例不具备 mGet 方法，自动降级回逐条 _getMemory。
+   */
+  async _getMemoriesByIds(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return []
+    const uniqueIds = [...new Set(ids.filter(Boolean))]
+    if (uniqueIds.length === 0) return []
+
+    const out = []
+    if (typeof this.redis.mGet === 'function') {
+      for (let offset = 0; offset < uniqueIds.length; offset += 200) {
+        const batch = uniqueIds.slice(offset, offset + 200)
+        const values = await this.redis.mGet(batch.map(id => `${PREFIX}:item:${id}`))
+        if (!Array.isArray(values)) {
+          logger?.warn?.('[MemoryV2] redis.mGet 返回非数组，降级逐条读取本批记忆')
+          for (const id of batch) {
+            const m = await this._getMemory(id)
+            if (m && typeof m === 'object') out.push(m)
+          }
+          continue
+        }
+        for (const raw of values) {
+          if (!raw) continue
+          try {
+            const parsed = JSON.parse(raw)
+            if (parsed && typeof parsed === 'object') out.push(parsed)
+          } catch {
+            // 单条损坏 JSON 静默跳过，与 _getMemory 语义一致
+          }
+        }
+      }
+      return out
+    }
+
+    for (const id of uniqueIds) {
+      const m = await this._getMemory(id)
+      if (m && typeof m === 'object') out.push(m)
+    }
+    return out
+  }
+
   /** 当前有效记忆数：排除已归档和已经超过 validTo 的事实。 */
   async countActiveByScope(scope, ownerId, groupId = '') {
     const redis = this.redis
@@ -804,18 +847,14 @@ export class MemoryStore {
     if (!options.excludeUser) groups.push({ scope: 'user', ownerId: String(userId), groupId: '' })
     groups.push({ scope: 'user_group', ownerId: String(userId), groupId: String(groupId || '') })
     groups.push({ scope: 'group', ownerId: String(groupId || ''), groupId: String(groupId || '') })
-    const out = []
+    const allIds = []
     for (const g of groups) {
       if (!g.ownerId) continue
       const ids = await redis.sMembers(IDX(g.scope, g.ownerId, g.groupId))
-      for (const id of ids) {
-        const m = await this._getMemory(id)
-        if (!m || m.status !== 'active') continue
-        if (m.validTo && m.validTo > 0 && m.validTo <= now) continue
-        out.push(m)
-      }
+      if (ids?.length) allIds.push(...ids)
     }
-    return out
+    const memories = await this._getMemoriesByIds(allIds)
+    return memories.filter(m => m.status === 'active' && !(m.validTo && m.validTo > 0 && m.validTo <= now))
   }
 
   /**
@@ -825,12 +864,8 @@ export class MemoryStore {
   async listUserGroupByGroup(groupId) {
     const gid = String(groupId)
     const ids = await this.redis.sMembers(GRP(gid))
-    const out = []
-    for (const id of ids) {
-      const m = await this._getMemory(id)
-      if (m && m.scope === 'user_group' && m.status === 'active') out.push(m)
-    }
-    return out
+    const memories = await this._getMemoriesByIds(ids)
+    return memories.filter(m => m.scope === 'user_group' && m.status === 'active')
   }
 
   /* ================= 管理 ================= */

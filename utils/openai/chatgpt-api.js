@@ -10,6 +10,45 @@ import { syncInnerOs } from '../innerOs.js';
 import { appendTimeContextToOpenAIMessages } from '../timeContext.js';
 import { fetchWithConnectionRetry } from '../network-retry.js';
 const CHATGPT_MODEL = 'gpt-4o-mini';
+function prependMemoryBlockToContent(content, memoryBlock) {
+    if (typeof content === 'string') {
+        return [memoryBlock, content].filter(Boolean).join('\n\n');
+    }
+    if (Array.isArray(content)) {
+        const next = structuredClone(content);
+        const firstText = next.find(part => part && part.type === 'text' && typeof part.text === 'string');
+        if (firstText) {
+            firstText.text = [memoryBlock, firstText.text].filter(Boolean).join('\n\n');
+        }
+        else {
+            next.unshift({ type: 'text', text: memoryBlock });
+        }
+        return next;
+    }
+    return content;
+}
+function prependMemoryBlockToOpenAIMessages(messages, memoryBlock) {
+    const normalized = typeof memoryBlock === 'string' ? memoryBlock.trim() : '';
+    if (!normalized || !Array.isArray(messages) || messages.length === 0) {
+        return messages;
+    }
+    let targetIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role === 'user') {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx < 0) {
+        return messages;
+    }
+    const next = messages.slice();
+    next[targetIdx] = {
+        ...messages[targetIdx],
+        content: prependMemoryBlockToContent(messages[targetIdx].content, normalized)
+    };
+    return next;
+}
 function extractTextContent(content) {
     if (!content) {
         return '';
@@ -334,7 +373,7 @@ export class ChatGPTAPI {
             const body = {
                 ...this._completionParams,
                 ...completionParams,
-                messages: appendTimeContextToOpenAIMessages(messages, opts.timeContext),
+                messages: appendTimeContextToOpenAIMessages(prependMemoryBlockToOpenAIMessages(messages, opts.memoryBlock), opts.timeContext),
                 stream
             };
             if (stream) {
@@ -617,107 +656,124 @@ export class ChatGPTAPI {
         const promptBudget = this._maxResponseTokens < this._maxModelTokens
             ? this._maxModelTokens - this._maxResponseTokens
             : this._maxModelTokens - 1;
-        let messages = [];
+        const prefixMessages = [];
         if (systemMessage) {
-            messages.push({
+            prefixMessages.push({
                 role: 'system',
                 content: systemMessage
             });
         }
-        const systemMessageOffset = messages.length;
         const currentRequestMessages = currentMessages
             .map(message => this._toRequestMessage(message))
             .filter(Boolean);
-        let nextMessages = messages.concat(currentRequestMessages);
         const currentTurnMessages = currentRequestMessages.length;
+        // 不做逐字 BPE 编码：改用 estimatePromptTokens 粗估，成本比 js-tiktoken 低两个数量级，
+        // 且不阻塞事件循环。估算方向必须向上偏——估低了就会放行超预算的请求，
+        // 撞上上游 context_length_exceeded 后只能清空会话。
+        // 维护增量 runningTokens 并按批收集历史段，退出循环后一次性组装，保持 O(N) 复杂度。
+        let runningTokens = 0;
+        for (const message of prefixMessages) {
+            runningTokens += estimateMessageTokens(message);
+        }
+        for (const message of currentRequestMessages) {
+            runningTokens += estimateMessageTokens(message);
+        }
+        const historyBatches = [];
         let nextHistoryMessagesCount = 0;
         let nextToolChainCount = 0;
         let keptHistoryMessagesCount = 0;
         let keptToolChainCount = 0;
         let stopReason = 'complete';
-        // 不做逐字 BPE 编码：改用 estimatePromptTokens 粗估，成本比 js-tiktoken 低两个数量级，
-        // 且不阻塞事件循环。估算方向必须向上偏——估低了就会放行超预算的请求，
-        // 撞上上游 context_length_exceeded 后只能清空会话。
-        let numTokens = 0;
-        do {
-            const includesOnlyCurrentTurn = nextMessages.length === systemMessageOffset + currentRequestMessages.length;
-            // 条数上限：历史条数超过 chatgptBlockCount 后停止继续读取父消息
-            const reachedBlockLimit = this._chatgptBlockCount > 0 && nextHistoryMessagesCount > this._chatgptBlockCount;
-            let nextNumTokensEstimate = 0;
-            for (const message of nextMessages) {
-                nextNumTokensEstimate += estimateMessageTokens(message);
-            }
-            // 估算终究是估算：判断时留 20% 余量，边界上宁可早停，也不放行可能超预算的请求。
-            const overBudget = nextNumTokensEstimate * 1.2 > promptBudget;
-            if (includesOnlyCurrentTurn || (!overBudget && !reachedBlockLimit)) {
-                messages = nextMessages;
-                numTokens = nextNumTokensEstimate;
+        // 首轮保底（includesOnlyCurrentTurn && overBudget）：即使当前轮自身超预算，也保留当前轮及对应 numTokens
+        let numTokens = runningTokens;
+        if (runningTokens * 1.2 > promptBudget) {
+            stopReason = 'budget';
+        }
+        else {
+            while (true) {
+                if (!parentMessageId) {
+                    stopReason = 'no_parent';
+                    break;
+                }
+                const parentMessage = await this._getMessageById(parentMessageId);
+                if (!parentMessage) {
+                    stopReason = 'missing_parent';
+                    break;
+                }
+                const storedRole = getStoredMessageRole(parentMessage.role);
+                let batchMessages;
+                let batchToolChainIncrement = 0;
+                if (storedRole === 'tool') {
+                    const toolHistoryMessages = [];
+                    let cursor = parentMessage;
+                    while (cursor && getStoredMessageRole(cursor.role) === 'tool') {
+                        toolHistoryMessages.unshift(cursor);
+                        cursor = cursor.parentMessageId ? await this._getMessageById(cursor.parentMessageId) : undefined;
+                    }
+                    parentMessageId = cursor?.parentMessageId;
+                    const assistantRequestMessage = cursor ? this._toRequestMessage(cursor) : null;
+                    const toolRequestMessages = toolHistoryMessages
+                        .map(message => this._toRequestMessage(message))
+                        .filter(Boolean);
+                    if (assistantRequestMessage?.role !== 'assistant' ||
+                        !assistantRequestMessage.tool_calls?.length ||
+                        toolRequestMessages.length !== toolHistoryMessages.length) {
+                        stopReason = 'invalid_tool_chain';
+                        continue;
+                    }
+                    batchMessages = [assistantRequestMessage, ...toolRequestMessages];
+                    batchToolChainIncrement = 1;
+                }
+                else {
+                    // 工具轮：本轮用户消息的图片落库时被 _stripImages 换成了 [图片]，
+                    // 这次请求按调用方给的原始 content 回放，否则模型拿到工具结果后就看不出图。
+                    // 必须逐段复制：syncInnerOs 会原地改首个 text part，共享数组会把全局提示写回调用方。
+                    const requestParent = opts.turnContent?.id === parentMessage.id
+                        ? { ...parentMessage, originalContent: this._cloneContentParts(opts.turnContent.content) }
+                        : parentMessage;
+                    const parentRequestMessage = this._toRequestMessage(requestParent);
+                    parentMessageId = parentMessage.parentMessageId;
+                    if (!parentRequestMessage) {
+                        stopReason = 'skip_unsupported_parent';
+                        continue;
+                    }
+                    batchMessages = [parentRequestMessage];
+                }
+                let batchTokens = 0;
+                for (const message of batchMessages) {
+                    batchTokens += estimateMessageTokens(message);
+                }
+                nextHistoryMessagesCount += batchMessages.length;
+                nextToolChainCount += batchToolChainIncrement;
+                const candidateTokens = runningTokens + batchTokens;
+                // 条数上限：历史条数超过 chatgptBlockCount 后停止继续读取父消息
+                const reachedBlockLimit = this._chatgptBlockCount > 0 && nextHistoryMessagesCount > this._chatgptBlockCount;
+                // 估算终究是估算：判断时留 20% 余量，边界上宁可早停，也不放行可能超预算的请求。
+                const overBudget = candidateTokens * 1.2 > promptBudget;
+                if (overBudget) {
+                    stopReason = 'budget';
+                    break;
+                }
+                if (reachedBlockLimit) {
+                    stopReason = 'block_count_reached';
+                    break;
+                }
+                historyBatches.push(batchMessages);
+                runningTokens = candidateTokens;
+                numTokens = runningTokens;
                 keptHistoryMessagesCount = nextHistoryMessagesCount;
                 keptToolChainCount = nextToolChainCount;
             }
-            if (overBudget) {
-                stopReason = 'budget';
-                break;
+        }
+        const messages = [...prefixMessages];
+        for (let i = historyBatches.length - 1; i >= 0; i--) {
+            for (const msg of historyBatches[i]) {
+                messages.push(msg);
             }
-            if (reachedBlockLimit) {
-                stopReason = 'block_count_reached';
-                break;
-            }
-            if (!parentMessageId) {
-                stopReason = 'no_parent';
-                break;
-            }
-            const parentMessage = await this._getMessageById(parentMessageId);
-            if (!parentMessage) {
-                stopReason = 'missing_parent';
-                break;
-            }
-            const storedRole = getStoredMessageRole(parentMessage.role);
-            if (storedRole === 'tool') {
-                const toolHistoryMessages = [];
-                let cursor = parentMessage;
-                while (cursor && getStoredMessageRole(cursor.role) === 'tool') {
-                    toolHistoryMessages.unshift(cursor);
-                    cursor = cursor.parentMessageId ? await this._getMessageById(cursor.parentMessageId) : undefined;
-                }
-                parentMessageId = cursor?.parentMessageId;
-                const assistantRequestMessage = cursor ? this._toRequestMessage(cursor) : null;
-                const toolRequestMessages = toolHistoryMessages
-                    .map(message => this._toRequestMessage(message))
-                    .filter(Boolean);
-                if (assistantRequestMessage?.role !== 'assistant' ||
-                    !assistantRequestMessage.tool_calls?.length ||
-                    toolRequestMessages.length !== toolHistoryMessages.length) {
-                    stopReason = 'invalid_tool_chain';
-                    continue;
-                }
-                nextMessages = nextMessages.slice(0, systemMessageOffset).concat([
-                    assistantRequestMessage,
-                    ...toolRequestMessages,
-                    ...nextMessages.slice(systemMessageOffset)
-                ]);
-                nextHistoryMessagesCount += 1 + toolRequestMessages.length;
-                nextToolChainCount += 1;
-                continue;
-            }
-            // 工具轮：本轮用户消息的图片落库时被 _stripImages 换成了 [图片]，
-            // 这次请求按调用方给的原始 content 回放，否则模型拿到工具结果后就看不出图。
-            // 必须逐段复制：syncInnerOs 会原地改首个 text part，共享数组会把全局提示写回调用方。
-            const requestParent = opts.turnContent?.id === parentMessage.id
-                ? { ...parentMessage, originalContent: this._cloneContentParts(opts.turnContent.content) }
-                : parentMessage;
-            const parentRequestMessage = this._toRequestMessage(requestParent);
-            parentMessageId = parentMessage.parentMessageId;
-            if (!parentRequestMessage) {
-                stopReason = 'skip_unsupported_parent';
-                continue;
-            }
-            nextMessages = nextMessages.slice(0, systemMessageOffset).concat([
-                parentRequestMessage,
-                ...nextMessages.slice(systemMessageOffset)
-            ]);
-            nextHistoryMessagesCount += 1;
-        } while (true);
+        }
+        for (const msg of currentRequestMessages) {
+            messages.push(msg);
+        }
         const maxTokens = Math.max(1, this._maxResponseTokens);
         const attemptedHistoryMessages = nextHistoryMessagesCount;
         const droppedHistoryMessages = Math.max(0, attemptedHistoryMessages - keptHistoryMessagesCount);

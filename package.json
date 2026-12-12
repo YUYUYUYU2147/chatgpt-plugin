@@ -71,7 +71,8 @@
     "test:mcpHeaders": "node --test --test-force-exit test/mcpHeaders.test.mjs",
     "test:mcpToolFilter": "node --test --test-force-exit test/mcpToolFilter.test.mjs",
     "test:entryImport": "node --test --test-force-exit test/entryImport.test.mjs",
+    "test:latency": "node --test --test-force-exit test/latencyHardening.test.mjs test/buildMessagesPerf.test.mjs",
     "check:fast": "node test/checkSyntax.mjs && node test/pathLeak.check.mjs && node test/lint.check.mjs",
-    "check": "npm run check:fast && npm run test:contextInjection && npm run test:env && npm run test:mcpHeaders && npm run test:mcpToolFilter && npm run test:entryImport && npm run test:config && npm run test:help && npm run test:providers && npm run test:thinking && npm run test:emoji && npm run test:media && npm run test:group-reply && npm run test:nuwa"
+    "check": "npm run check:fast && npm run test:contextInjection && npm run test:env && npm run test:mcpHeaders && npm run test:mcpToolFilter && npm run test:entryImport && npm run test:latency && npm run test:config && npm run test:help && npm run test:providers && npm run test:thinking && npm run test:emoji && npm run test:media && npm run test:group-reply && npm run test:nuwa"
   }
 }

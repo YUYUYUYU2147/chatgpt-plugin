@@ -1026,6 +1026,8 @@ export class chatgpt extends plugin {
     }
 
     // 加载相关记忆（V2：按当前问题相关性召回，非最新N条）
+    // 召回记忆保留为独立本轮字段 memoryBlock 透传给核心链路，不拼入写入会话历史的用户原文
+    let memoryBlock = ''
     if (config.enableMemory) {
       try {
         const { buildMemoryPrompt } = await import('../utils/memory/recall.js')
@@ -1036,7 +1038,7 @@ export class chatgpt extends plugin {
           }
         })
         if (memoryPrompt) {
-          prompt = memoryPrompt + '\n\n' + prompt
+          memoryBlock = memoryPrompt
           logger.info(`[Memory] 为用户 ${e.user_id} 召回了 ${memoryPrompt.split('\n').filter(l => l.startsWith('- {')).length} 条相关记忆`)
         }
       } catch (err) {
@@ -1068,7 +1070,7 @@ export class chatgpt extends plugin {
       const options = automatic && e.isGroup
         ? { groupAutoReply: true, onAnswerRequest, settings: { enableGroupContext: true, groupContextFromLatest: true } }
         : {}
-      let chatMessage = await Core.sendMessage.bind(this)(prompt, conversation, profile.id, e, { ...options, allowFallback: true, providerSource, sessionKey: key })
+      let chatMessage = await Core.sendMessage.bind(this)(prompt, conversation, profile.id, e, { ...options, ...(memoryBlock ? { memoryBlock } : {}), allowFallback: true, providerSource, sessionKey: key })
       if (chatMessage?.noMsg) {
         return false
       }
@@ -1246,13 +1248,15 @@ export class chatgpt extends plugin {
           }
         })
       }
-      // 处理内容和引用中的图片
-      const regex = /\b((?:https?|ftp|file):\/\/[-a-zA-Z0-9+&@#/%?=~_|!:,.;]*[-a-zA-Z0-9+&@#/%=~_|])/g
-      let responseUrls = response.match(regex)
+      // 处理内容和引用中的图片（未开工具箱时跳过回复 URL 探测，仅保留引用项中既有的 imageLink）
       let imgUrls = []
-      if (responseUrls) {
-        let images = await Promise.all(responseUrls.map(link => isImage(link)))
-        imgUrls = responseUrls.filter((link, index) => images[index])
+      if (config.enableToolbox) {
+        const regex = /\b(https?:\/\/[-a-zA-Z0-9+&@#/%?=~_|!:,.;]*[-a-zA-Z0-9+&@#/%=~_|])/g
+        let responseUrls = response.match(regex)
+        if (responseUrls) {
+          let images = await Promise.all(responseUrls.map(link => isImage(link)))
+          imgUrls = responseUrls.filter((link, index) => images[index])
+        }
       }
       for (let quote of quotemessage) {
         if (quote.imageLink) imgUrls.push(quote.imageLink)

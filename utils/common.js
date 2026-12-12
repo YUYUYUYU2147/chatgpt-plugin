@@ -631,17 +631,7 @@ export function completeJSON(input) {
   return result
 }
 
-export async function isImage(link) {
-  try {
-    let response = await fetch(link)
-    let body = await response.arrayBuffer()
-    let buf = buffer.Buffer.from(body)
-    let magic = buf.toString('hex', 0, 4)
-    return ['ffd8', '8950', '4749'].includes(magic)
-  } catch (error) {
-    return false
-  }
-}
+export { isImage } from './imageSniff.js'
 
 export async function getPublicIP() {
   try {

@@ -9,12 +9,12 @@ mock.module('../../../lib/plugins/plugin.js', { defaultExport: class {
 mock.module('../../../lib/common/common.js', { defaultExport: {} })
 mock.module('../utils/tts/microsoft-azure.js', { defaultExport: {} })
 /** 语音开关与合成结果由用例按需改写；默认不启用语音，保持其它用例的既有路径 */
-const harness = { useTTS: false, audio: undefined }
+const harness = { useTTS: false, audio: undefined, isImageCalls: [], isImageResult: () => false }
 mock.module('../utils/common.js', { namedExports: {
   completeJSON() {}, formatDate() {}, formatDate2() {}, generateAudio: async () => harness.audio, getDefaultReplySetting() {},
   getImageOcrText() {}, parseSourceImg: async () => false, getUin: e => e.self_id,
   getUserData: async () => ({ mode: 'responses' }), getUserReplySetting: async () => (harness.useTTS ? { useTTS: true } : {}),
-  isImage() {}, makeForwardMsg() {}, normalizeChatMode: mode => mode, randomString() {}, render() {}, renderUrl() {}
+  isImage: async link => { harness.isImageCalls.push(link); return harness.isImageResult(link) }, makeForwardMsg() {}, normalizeChatMode: mode => mode, randomString() {}, render() {}, renderUrl() {}
 } })
 mock.module('../utils/conversation.js', { namedExports: { deleteConversation() {}, getConversations() {}, getLatestMessageIdByConversationId() {} } })
 mock.module('../utils/tts.js', { namedExports: { convertSpeaker() {}, speakers: [] } })
@@ -174,13 +174,86 @@ test('聊天记忆日志按实际注入条目计数，不能把非空召回显�
   chat.e = e
   await chat.abstractChat(e, e.msg, 'responses', false, { automatic: true })
   assert.equal(requests.length, 1)
-  const [prompt] = requests[0]
-  assert.match(prompt, /用户昵称小玉/)
-  assert.match(prompt, /用户偏好手冲咖啡/)
-  assert.doesNotMatch(prompt, /用户爱打篮球/)
+  const [prompt, , , , options] = requests[0]
+  assert.equal(prompt, '咖啡怎么冲')
+  assert.match(options.memoryBlock, /用户昵称小玉/)
+  assert.match(options.memoryBlock, /用户偏好手冲咖啡/)
+  assert.doesNotMatch(options.memoryBlock, /用户爱打篮球/)
   assert.deepEqual(logs.filter(message => message.startsWith('[Memory]')), [
     '[Memory] 为用户 123 召回了 2 条相关记忆'
   ])
+})
+
+test('开启记忆 V2 时召回记忆通过 memoryBlock 独立传入，不写入 Redis 历史也不污染后处理器与渲染入参（保留 innerOs）', async t => {
+  const { MemoryStore } = await import('../utils/memory/store.js')
+  const { providerConversationKey, resolveProvider } = await import('../utils/providers.js')
+  const previous = { ...Config }
+  const saved = new Map()
+  const postEvents = []
+  const cachedPrompts = []
+  const renderedPrompts = []
+  t.mock.method(globalThis.logger, 'debug', () => {})
+  t.mock.method(redis, 'get', async key => saved.get(key) || null)
+  redis.set = async (key, value) => { saved.set(key, value) }
+  t.mock.method(MemoryStore.prototype, 'listRecallCandidates', async () => [
+    { factKey: 'identity.nickname', factValue: '小玉', text: '用户昵称小玉', scope: 'user', ownerId: '123', status: 'active', importance: 0.9, confidence: 0.9 }
+  ])
+  t.after(() => {
+    delete redis.set
+    requests.length = 0
+    scriptedResponse = undefined
+    for (const key of Object.keys(Config)) delete Config[key]
+    Object.assign(Config, previous)
+  })
+  Object.assign(Config, {
+    defaultProviderId: 'responses', enableMemory: true, enableToolbox: false,
+    paimon_globalInnerOs: '保持简短内心独白',
+    blacklist: [], whitelist: [], blockWords: [], promptBlockWords: []
+  })
+  requests.length = 0
+  scriptedResponse = async () => ({ text: '手冲水温建议 92 度。', actualProviderId: 'responses' })
+  const e = {
+    isGroup: true, group_id: '100', self_id: '999', user_id: '123', isMaster: true,
+    sender: { user_id: '123', role: 'member' }, msg: '咖啡怎么冲', message: [],
+    reply: async () => {},
+    runtime: {
+      handler: {
+        has: name => name === 'chatgpt.response.post',
+        call: async (_name, _e, payload) => { postEvents.push(payload) }
+      }
+    }
+  }
+  const chat = Object.create(chatgpt.prototype)
+  chat.e = e
+  chat.reply = async () => {}
+  chat.cacheContent = async (_e, _use, _content, promptArg) => { cachedPrompts.push(promptArg) }
+  chat.renderImage = async (_e, _use, _content, promptArg) => { renderedPrompts.push(promptArg) }
+
+  await chat.abstractChat(e, '咖啡怎么冲', 'responses', false, { automatic: true })
+  assert.equal(requests.length, 1)
+  const [sentPrompt, , , , sentOptions] = requests[0]
+  assert.match(sentOptions.memoryBlock, /用户昵称小玉/)
+  assert.doesNotMatch(sentPrompt, /用户昵称小玉/)
+  assert.match(sentPrompt, /咖啡怎么冲/)
+  assert.match(sentPrompt, /保持简短内心独白/, '首轮应保留既有 innerOs 注入')
+
+  const key = providerConversationKey(resolveProvider('responses'), '123')
+  const stored = JSON.parse(saved.get(key))
+  assert.equal(stored.messages.length, 2)
+  assert.equal(stored.messages[0].role, 'user')
+  assert.doesNotMatch(stored.messages[0].content, /用户昵称小玉/, 'Redis 历史不得包含召回记忆')
+  assert.match(stored.messages[0].content, /咖啡怎么冲/)
+  assert.match(stored.messages[0].content, /保持简短内心独白/, 'Redis 历史应保留既有 innerOs')
+
+  assert.equal(postEvents.length, 1)
+  assert.doesNotMatch(postEvents[0].prompt, /用户昵称小玉/)
+  assert.equal(cachedPrompts.length, 1)
+  assert.doesNotMatch(cachedPrompts[0], /用户昵称小玉/)
+
+  // 图片模式同样收到干净用户原文
+  await chat.abstractChat(e, '咖啡怎么冲', 'responses', true, { automatic: true })
+  assert.equal(renderedPrompts.length, 1)
+  assert.equal(renderedPrompts[0], '咖啡怎么冲')
 })
 
 test('自主回复消耗共享限额并复查，直接呼叫超限后不转自主回复，权限拦截仍生效', async t => {
@@ -666,4 +739,51 @@ test('直接呼叫发生在判断请求中，判断结果不能再进入正式�
   await settleLifecycle()
   assert.deepEqual(dispatched, ['直接问题'])
   assert.deepEqual(flow.output, [['直接正文']])
+})
+
+test('未开工具箱跳过回复 URL 的 isImage 探测但保留引用图链接；开启时仅探测 http/https 链接', async t => {
+  const previous = { ...Config }
+  harness.isImageCalls.length = 0
+  harness.isImageResult = () => true
+  redis.set = async () => {}
+  t.after(() => {
+    delete redis.set
+    harness.isImageCalls.length = 0
+    harness.isImageResult = () => false
+    scriptedResponse = undefined
+    for (const key of Object.keys(Config)) delete Config[key]
+    Object.assign(Config, previous)
+  })
+  Object.assign(Config, {
+    defaultProviderId: 'responses', enableMemory: false, enableToolbox: false,
+    blacklist: [], whitelist: [], blockWords: [], promptBlockWords: []
+  })
+  const e = {
+    isGroup: true, group_id: '100', self_id: '999', user_id: '123', isMaster: true,
+    sender: { user_id: '123' }, message: [], reply: async () => {}
+  }
+  const chat = Object.create(chatgpt.prototype)
+  chat.e = e
+  chat.reply = async () => {}
+  const cachedImgUrls = []
+  chat.cacheContent = async (_e, _use, _resp, _prompt, _quote, _mood, _suggest, imgUrls) => {
+    cachedImgUrls.push(imgUrls)
+  }
+
+  scriptedResponse = async () => ({
+    text: '查看 https://example.com/pic.png 与 http://example.com/a.jpg',
+    quote: [{ text: '引用来源', url: 'https://ref.example', imageLink: 'https://ref.example/quote.png' }]
+  })
+  await chat.abstractChat(e, '测试未开工具箱', undefined, false, { automatic: true })
+  assert.deepEqual(harness.isImageCalls, [], 'enableToolbox 为假时不应调用 isImage')
+  assert.deepEqual(cachedImgUrls.at(-1), ['https://ref.example/quote.png'], '应保留引用项中的 quote.imageLink')
+
+  Config.enableToolbox = true
+  harness.isImageCalls.length = 0
+  scriptedResponse = async () => ({
+    text: '多协议 https://example.com/a.png http://example.com/b.jpg ftp://example.com/c.png file:///etc/passwd'
+  })
+  await chat.abstractChat(e, '测试开启工具箱', undefined, false, { automatic: true })
+  assert.deepEqual(harness.isImageCalls, ['https://example.com/a.png', 'http://example.com/b.jpg'])
+  assert.deepEqual(cachedImgUrls.at(-1), ['https://example.com/a.png', 'http://example.com/b.jpg'])
 })
