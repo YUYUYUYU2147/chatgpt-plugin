@@ -141,7 +141,8 @@ Prefer this tool for layout / information design and for illustrations and custo
 Rules:
 1. Put the complete brief into "request": for cards, all text and data plus the layout; for illustrations, the subject, its structure or pose, must-have visual elements and the style. Facts the user did not give you will not be invented.
 2. Do NOT repeat the image's content in your final reply: the image is the answer. After the tool succeeds, either say nothing or send one very short confirmation.
-3. Set "send_html_file": true only when the user explicitly asks for the HTML file / source; otherwise leave it out and only the image is sent.`
+3. Set "send_html_file": true only when the user explicitly asks for the HTML file / source; otherwise leave it out and only the image is sent.
+4. Output is a single static screenshot, not an interactive page: never request paginated, multi-page, tabbed, or click/scroll-to-reveal layouts; condense such requests into one static image.`
 
   func = async (opts, e) => {
     const request = typeof opts.request === 'string' ? opts.request.trim() : ''
