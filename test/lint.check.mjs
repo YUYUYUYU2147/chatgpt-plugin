@@ -27,6 +27,7 @@
  *    内容是否支撑断言」是章节级判断，机械查不了，留在评审（AGENTS.md「逐个打开核对」规则）。
  *    描述历史状态或记录改名前后对照的行会故意写上不存在的旧名，用行内 `lint-ignore` 豁免。
  */
+import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -204,8 +205,21 @@ for (const entry of readdirSync(testDir, { withFileTypes: true })) {
 }
 
 // 规则 4：脚本里的 test/ 路径必须真实存在（改文件名/删文件后最容易漏）
-const referenced = [...scriptsText.matchAll(/test\/[\w./-]+\.(?:m?js)/g)].map(match => match[0])
-for (const file of new Set(referenced)) {
+function referencedTests(text) {
+  return new Set([...text.matchAll(/test\/[\w./-]+\.(?:m?js)/g)].map(match => match[0]))
+}
+
+if (process.argv.includes('--staged-tests')) {
+  // 部分暂存时，清单和文件名都必须来自本次提交使用的索引。
+  const git = (...args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' })
+  const manifest = JSON.parse(git('cat-file', 'blob', ':package.json'))
+  const indexed = new Set(git('ls-files', '--cached', '-z', '--', 'test/').split('\0'))
+  for (const file of referencedTests(Object.values(manifest.scripts).join('\n'))) {
+    if (!indexed.has(file)) violations.push('暂存的 package.json 引用了不在 Git 索引中的测试文件 ' + file)
+  }
+}
+
+for (const file of referencedTests(scriptsText)) {
   try {
     statSync(path.join(ROOT, file))
   } catch {

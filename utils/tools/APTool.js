@@ -150,8 +150,11 @@ export class APTool extends AbstractTool {
     // 只认严格 false：个别版本没有 return 语句，undefined 必须按已受理处理。
     const drawRejected = 'Error: the drawing plugin did not accept this request, so no picture is being drawn. Do not claim a picture was drawn and do not retry automatically. The plugin may already have told the user why — do not invent a reason.'
 
+    const drawAccepted = 'Draw request accepted. Do not claim the picture is ready or sent. Do not call this tool again for the same request.'
+    const generationFailed = 'Error: generation failed or was rejected. Do not claim the result was generated or sent. Do not retry automatically or invent a reason.'
+
     // 统一结果处理：画图成功时异步推送 Prompt Gallery
-    // 入队型插件在本函数返回时图还没生成，capturedImages 必然为空，因此它们的作品不会进画廊（既成事实，非本次引入）
+    // 只在同步生成完成后推送，避免把受理时捕获的预览图当作成品。
     const finishDraw = (resultMsg, success) => {
       if (enableGallery && success && capturedImages.length > 0) {
         // 异步推送，不阻塞返回
@@ -253,8 +256,8 @@ export class APTool extends AbstractTool {
         const strPaint = aspectRatioText[aspectRatio] ?? '';
         new_e.msg = `#sf绘图${strPaint} ${charactersName}, ${Config.sfPluginToPaintPrefix}, ${processedTags}, ${qualityTags}`;
         logger.info('[ChatGPT][DrawTool]开始调用sf插件绘画：\nmsg: ', new_e.msg);
-        await sf.sf_draw(new_e);
-        return finishDraw('draw success, picture has been sent.', true);
+        if (await sf.sf_draw(new_e) === false) return generationFailed;
+        return drawAccepted;
       }
 
       // 使用SF插件mj
@@ -273,11 +276,11 @@ export class APTool extends AbstractTool {
         new_e.msg = `${cmd} ${charactersName}, ${Config.sfPluginToPaintPrefix}, ${processedTags}${strPaint}`;
         logger.info('[ChatGPT][DrawTool]开始调用sf-MJ插件绘画：\nmsg: ', new_e.msg);
         if (cmd === '#mjc' || cmd === '#nic') {
-          await sfmj.mj_draw_with_link(new_e);
-        } else {
-          await sfmj.mj_draw(new_e);
+          if (await sfmj.mj_draw_with_link(new_e) === false) return generationFailed;
+          return finishDraw('draw success, picture has been sent.', true);
         }
-        return finishDraw('draw success, picture has been sent.', true);
+        if (await sfmj.mj_draw(new_e) === false) return generationFailed;
+        return drawAccepted;
       }
 
       // 使用SF即梦绘画与视频生成
@@ -295,7 +298,7 @@ export class APTool extends AbstractTool {
         new_e.msg = `${cmd}${strPaint} ${charactersName}, ${Config.sfPluginToPaintPrefix}, ${processedTags}`;
         logger.info(`[ChatGPT][DrawTool]开始调用sf插件${cmd}：\nmsg: `, new_e.msg);
 
-        await sfjm.call_Jimeng_Api(new_e);
+        if (await sfjm.call_Jimeng_Api(new_e) === false) return generationFailed;
         return finishDraw('generation success, result has been sent.', true);
       }
 
@@ -311,7 +314,7 @@ export class APTool extends AbstractTool {
         const strPaint = aspectRatioText[aspectRatio] ?? '';
         new_e.msg = `#d魔搭编辑图片${strPaint} ${charactersName}, ${Config.sfPluginToPaintPrefix}, ${processedTags}`;
         logger.info('[ChatGPT][DrawTool]开始调用sf插件dd绘画：\nmsg: ', new_e.msg);
-        await sfdd.dd_custom_command(new_e);
+        if (await sfdd.dd_custom_command(new_e) === false) return generationFailed;
         return finishDraw('draw success, picture has been sent.', true);
       }
 
@@ -328,11 +331,11 @@ export class APTool extends AbstractTool {
         if (plugin === 'gemini-Image-gg') {
           new_e.msg = `#g谷歌编辑图片 ` + prompt;
           logger.info('[ChatGPT][DrawTool]开始调用sf插件：\nmsg: ', new_e.msg);
-          await sf.gg_select_and_chat(new_e);
+          if (await sf.gg_select_and_chat(new_e) === false) return generationFailed;
         } else {
           new_e.msg = `#sgpt编辑图片 ` + prompt;
           logger.info('[ChatGPT][DrawTool]开始调用sf插件：\nmsg: ', new_e.msg);
-          await sf.sf_select_and_chat(new_e);
+          if (await sf.sf_select_and_chat(new_e) === false) return generationFailed;
         }
         return finishDraw('draw success, picture has been sent.', true);
       }

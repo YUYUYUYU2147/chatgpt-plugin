@@ -57,6 +57,7 @@ mock.module('../utils/proxy.js', {
       if (url !== videoUrl) return newFetch(url, options)
       assert.equal(options.redirect, 'manual')
       assert.ok(options.agent, '严格模式仍须固定连接目标')
+      if (typeof videoResponse === 'function') return videoResponse(options)
       return new Response(videoResponse.body, { headers: videoResponse.headers })
     }
   }
@@ -504,5 +505,80 @@ test('未传 options.prompt 的旧调用方仍沿用 e.msg（回归）', async (
     assert.equal(geminiCalls[0].prompt, '完全不同的原始用户问题')
   } finally {
     cfg.geminiKey = originalKey
+  }
+})
+
+async function finishRetry(t, pending, attempts) {
+  // 先让首次请求的异步错误进入等待，再推进重试时钟。
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  await flush()
+  t.mock.timers.tick(999)
+  await flush()
+  assert.equal(attempts(), 1)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.equal(attempts(), 2)
+  t.mock.timers.tick(5000)
+  await flush()
+  assert.equal(attempts(), 2)
+  return pending
+}
+
+test('传输失败后静默补试，重新固定连接并返回媒体', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const agents = []
+  const messages = []
+  videoResponse = ({ agent }) => {
+    agents.push(agent)
+    if (agents.length === 1) throw new Error('连接中断')
+    return new Response(mp4Header, { headers: { 'content-type': 'video/mp4' } })
+  }
+  const pending = url2Base64(videoUrl, true, false, {
+    ...strictVideoOptions, onError: err => messages.push(err.message)
+  }, { reply: msg => messages.push(msg) })
+  const result = await finishRetry(t, pending, () => agents.length)
+  assert.deepEqual(result, mp4Header)
+  assert.equal(agents.length, 2)
+  assert.notEqual(agents[0], agents[1])
+  assert.deepEqual(messages, [])
+})
+
+test('HTTP 失败后补试流中断，只报告一次并脱敏，举手重绘静默', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const silent of [false, true]) {
+    const replies = []
+    const errors = []
+    let calls = 0
+    videoResponse = () => {
+      if (++calls === 1) return new Response(null, { status: 503 })
+      const response = new Response(mp4Header, { headers: { 'content-type': 'video/mp4' } })
+      response.body[Symbol.asyncIterator] = async function * () { throw new Error('流中断 ' + videoUrl) }
+      return response
+    }
+    const pending = url2Base64(videoUrl, true, false, {
+      ...strictVideoOptions, onError: err => errors.push(err.message)
+    }, { isFromHandUpRepaint: silent, reply: msg => replies.push(msg) })
+    const result = await finishRetry(t, pending, () => calls)
+    assert.equal(result, null)
+    assert.equal(calls, 2)
+    assert.deepEqual(replies, silent ? [] : ['多媒体下载失败，2 次尝试均失败，请重新发送。'])
+    assert.equal(errors.length, 1)
+    assert.match(errors[0], /流中断/)
+    assert.ok(!errors[0].includes(videoUrl))
+  }
+})
+
+test('类型和大小拒绝不补试', async () => {
+  for (const response of [
+    new Response('登录', { headers: { 'content-type': 'text/html' } }),
+    new Response(Buffer.alloc(1025), { headers: { 'content-type': 'video/mp4' } })
+  ]) {
+    let calls = 0
+    videoResponse = () => {
+      calls++
+      return response
+    }
+    assert.equal(await url2Base64(videoUrl, true, false, strictVideoOptions), null)
+    assert.equal(calls, 1)
   }
 })

@@ -77,12 +77,27 @@
 - 内容探测用例依赖宿主的 `file-type`，这个布局里没有时会自己标 skip（`# skipped 3`），不会变红。
 - 实验目录用完即删。
 
+## 独立工作树
+
+本地多 Agent 实施、独立评审和 PR 合并预览共用以下步骤。每个工作树使用独立临时根，放在运行中的宿主扫描目录之外。
+
+1. 在原仓库确认目标提交。验证用 `git worktree add --detach <临时根>/plugins/chatgpt-plugin <目标提交>`，实施时改用 `-b <任务分支>` 替代 `--detach`。核对工作树 HEAD。保留目录深度，宿主导入依赖 `../../../lib`。
+2. 对可信的本地代码，用 PowerShell `New-Item -ItemType Junction -Path <链接> -Target <源目录>` 关联下表目录。先确认源存在、链接位置空缺，记录本次创建的链接。不要通过链接安装依赖或写入共享目录。不可信代码使用隔离环境。
+3. 在目标工作树按其 package.json 运行专项测试。缺 uuid、htmlparser2 时先检查插件依赖链接，缺宿主模块时核对宿主布局。依赖版本与目标分支不兼容时改用独立安装。
+4. 先确认未提交改动已安全保留。逐个核对本次链接的 LinkType 和 Target，用 `[System.IO.Directory]::Delete($linkPath, $false)` 仅移除链接，确认源目录仍在，再执行 `git worktree remove <工作树路径>`。不要递归删除链接目标。
+
+| 临时根下的链接 | 真实宿主根下的源目录 |
+| --- | --- |
+| `lib` | `lib` |
+| `node_modules` | `node_modules` |
+| `plugins/chatgpt-plugin/node_modules` | `plugins/chatgpt-plugin/node_modules` |
+
 ## 远端 PR：合并前验证
 
-审查/合并来件 PR（fork 分支不在 origin 上）时，与上节模拟宿主不同：这里复用本机真实的宿主与 `node_modules`，验证对象是 PR 的**合并预览**而不是 head。PR 页面上不会有 check 结论，验证结论只能自己跑出来。
+审查/合并来件 PR（fork 分支不在 origin 上）时，这里复用本机真实的宿主与 `node_modules`，验证对象是 PR 的**合并预览**而不是 head。PR 页面上不会有 check 结论，验证结论只能自己跑出来。
 
 - 取代码：`git fetch origin refs/pull/<N>/head:refs/remotes/pull/<N>`，同理取 `refs/pull/<N>/merge`（合并预览）。**验证用 merge**——分支可能落后 base：head 上的失败不一定是 PR 的问题，用 base 的测试脚本组成也会误报（对没有 `pathLeak` 的旧树跑 `pathLeak` 必假红）。
-- 不动部署树的验证配方：`git worktree add --detach <临时根>/plugins/chatgpt-plugin`（目录深度与真实布局一致——`../../../lib` 的解析依赖它）→ 建三个 junction 指向真实环境：`<临时根>/lib`、`<临时根>/node_modules`、`<临时根>/plugins/chatgpt-plugin/node_modules` → 跑**目标树自己的** `package.json` 脚本。收尾顺序：**先摘 junction，再 `git worktree remove`**（防递归删除沿链接进真实目录）。
+- 按[独立工作树](#独立工作树)准备合并预览的验证环境，使用目标树自己的测试脚本。
 - 闭环自证：`git rev-parse <合并提交>^{tree}` 与本地验证过的 `pull/<N>/merge` 树一致，即"本地验证的就是落地的"。
 
 ## 临时探针与真实链路

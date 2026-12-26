@@ -1051,9 +1051,9 @@ export async function resolveSafeRemoteMediaUrl(url, { trusted: forcedTrusted = 
   try {
     resolved = await dns.lookup(hostname, { all: true })
   } catch (err) {
-    throw new Error('媒体地址域名解析失败')
+    throw new MediaTransportError('媒体地址域名解析失败', { cause: err })
   }
-  if (!resolved.length) throw new Error('媒体地址域名没有解析结果')
+  if (!resolved.length) throw new MediaTransportError('媒体地址域名没有解析结果')
   let picked = null
   let fallback = null
   for (const item of resolved) {
@@ -1111,6 +1111,8 @@ function createPinnedAgent(protocol, { address, family }) {
   return protocol === 'https:' ? new https.Agent({ lookup }) : new http.Agent({ lookup })
 }
 
+class MediaTransportError extends Error {}
+
 /**
  * 下载媒体到 Buffer：手动接管重定向（逐跳校验）并限制响应体字节数
  *
@@ -1140,6 +1142,7 @@ async function downloadMediaToBuffer(url, { maxSizeBytes, verifyUrl, trustPrivat
 
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let transferring = true
     try {
       const response = await newFetch(currentUrl, {
         redirect: 'manual',
@@ -1147,6 +1150,7 @@ async function downloadMediaToBuffer(url, { maxSizeBytes, verifyUrl, trustPrivat
         headers: { 'user-agent': 'Mozilla/5.0 (compatible; YunzaiBot)' },
         ...(pinnedAgent ? { agent: pinnedAgent } : {})
       })
+      transferring = false
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location')
@@ -1160,7 +1164,7 @@ async function downloadMediaToBuffer(url, { maxSizeBytes, verifyUrl, trustPrivat
 
       if (!response.ok) {
         response.body?.destroy?.()
-        throw new Error(`媒体下载失败：HTTP ${response.status || response.statusText}`)
+        throw new MediaTransportError(`媒体下载失败：HTTP ${response.status || response.statusText}`)
       }
 
       let contentType = response.headers.get('content-type') || ''
@@ -1184,15 +1188,18 @@ async function downloadMediaToBuffer(url, { maxSizeBytes, verifyUrl, trustPrivat
 
       const chunks = []
       let total = 0
+      transferring = true
       for await (const chunk of response.body) {
         total += chunk.length
         if (total > maxSizeBytes) {
+          transferring = false
           response.body.destroy?.()
           throw new Error(`媒体文件超过限制大小 ${sizeTip}`)
         }
         chunks.push(chunk)
       }
 
+      transferring = false
       const buffer = Buffer.concat(chunks)
       if (detectVideoType) {
         // 复用宿主的文件签名检测，在大小校验后执行；不能仅凭 URL 后缀或请求参数信任视频类型。
@@ -1212,6 +1219,9 @@ async function downloadMediaToBuffer(url, { maxSizeBytes, verifyUrl, trustPrivat
         contentType,
         contentLength: total
       }
+    } catch (error) {
+      if (transferring) throw new MediaTransportError(error.message || String(error), { cause: error })
+      throw error
     } finally {
       clearTimeout(timer)
     }
@@ -1243,6 +1253,7 @@ async function downloadMediaToBuffer(url, { maxSizeBytes, verifyUrl, trustPrivat
  */
 export async function url2Base64(url, isReturnBuffer = false, isReturnBlob = false, opt = {}, e = {}) {
   // 本函数对外契约是「失败返回 null」，调用方拿不到异常，只能通过回调取真实原因
+  let retried = false
   const reportError = (message) => {
     if (typeof opt.onError !== 'function') return
     try { opt.onError(new Error(message)) } catch (err) { logger.warn('[ChatGPT][url2Base64] onError 回调异常: ' + (err?.message || err)) }
@@ -1339,13 +1350,24 @@ export async function url2Base64(url, isReturnBuffer = false, isReturnBlob = fal
 
     } else {
       // 3. 常规 URL 下载：手动接管重定向 + 流式累计字节上限
-      const downloaded = await downloadMediaToBuffer(url, {
+      const downloadOptions = {
         maxSizeBytes: maxSizeInBytes,
         // enforceAlwaysBlocked：私网/CGNAT 放行，但仍要校验并固定连接（拦回环与云元数据）
         verifyUrl: !allowPrivateNetwork || opt.enforceAlwaysBlocked === true,
         trustPrivate: opt.enforceAlwaysBlocked === true,
         expectedKind: opt.mediaKind
-      });
+      }
+      let downloaded
+      try {
+        downloaded = await downloadMediaToBuffer(url, downloadOptions)
+      } catch (error) {
+        if (!(error instanceof MediaTransportError) || !/^https?:\/\//i.test(url)) throw error
+        logger.warn('[ChatGPT][url2Base64] 首次下载失败，1 秒后重试：' + hidePrivacyInfo(error.message))
+        await new Promise(resolve => setTimeout(resolve, 1000))
+        retried = true
+        downloaded = await downloadMediaToBuffer(url, downloadOptions)
+        retried = false
+      }
       buffer = downloaded.buffer;
       contentLength = downloaded.contentLength;
       contentType = downloaded.contentType || 'image/jpeg';
@@ -1404,7 +1426,7 @@ export async function url2Base64(url, isReturnBuffer = false, isReturnBlob = fal
   } catch (error) {
     logger.mark(logger.blue('[派蒙nai]'), logger.cyan(`[ChatGPT][url2Base64 错误]`), logger.red(hidePrivacyInfo(error.message || String(error))));
     if (e.reply) {
-      if (!e.isFromHandUpRepaint) e.reply('引用的文件地址已失效或解析失败，请重新发送.', true);
+      if (!e.isFromHandUpRepaint) e.reply(retried ? '多媒体下载失败，2 次尝试均失败，请重新发送。' : '引用的文件地址已失效或解析失败，请重新发送.', true);
     }
     // 本函数对外契约是「失败返回 null」，调用方只能通过回调拿到真实原因
     reportError(hidePrivacyInfo(error.message || String(error)))

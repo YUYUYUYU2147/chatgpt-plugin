@@ -14,7 +14,7 @@ chatgpt-plugin 是挂载在 TRSS-Yunzai / Yunzai v3 下的 AI 对话插件，包
 | `apps/派蒙meme.js`、`utils/memeCategory.js`、`resources/memeList/` | [meme](docs/agent-guides/meme.md)；改模板另读渲染指南 |
 | `utils/config.js`、`guoba.support.js`、provider 输出上限、`model/SubLLM.js` 参数传递 | [配置](docs/agent-guides/configuration.md) |
 | 插件注册、动态规则、priority、定时任务、Redis 操作、遗留接口 | [运行时](docs/agent-guides/runtime.md) |
-| 选择/编写测试、mock、临时探针、测试环境排障、无宿主环境复跑 check、远端 PR 合并前验证 | [测试](docs/agent-guides/testing.md) |
+| 选择/编写测试、mock、临时探针、测试环境排障、独立工作树、多 Agent 实施、无宿主环境复跑 check、远端 PR 合并前验证 | [测试](docs/agent-guides/testing.md) |
 
 ## Agent skills
 
@@ -44,10 +44,10 @@ single-context: one root `GLOSSARY.md` plus ADRs under `docs/adr/`. See `docs/ag
 - **写「N 处都…」「所有…」「一律…」这类全称断言，或断言某个默认值 / 某处机制的行为之前，逐个打开被断言的位置核对**，不要只核对自己刚改的那一处，并把核对结果（哪几处、各处读到什么）列进汇报，别只给结论。用例数、文件数这类计数只抄当次命令的输出，不凭记忆或跨轮累加。本仓已因此出现过五次失实且都活到了评审：四个 provider 分支的错误措辞（Gemini 实际不同）、测试注释宣称"天然免疫"误伤、锅巴说明文案前后半句矛盾、把「缺 type 时兜底 sse」误挂到「面板手工新增行」上（真正的默认值是 `defaultValue: 'stdio'`）、把 41 例写成 42 例。
 - **需求多轮确认后先交方案、不动代码**：结论按「待批方案」列出，等用户明确说「开始 / 动手 / 执行」再实现；回答完问题、说「按推荐来」都不算开工许可。用户直接调用实施类 skill（`implement-spec`、`tdd`）即视为开工许可。
 - **不主动 `git add` / `commit` / `push`**；只有用户在当前请求中明确要求才执行。提交 message 用 `feat: 中文描述` / `fix: 中文描述`。
-- **不要 GitHub CI**：`.github/workflows/` 里不放任何跑检查的 workflow，push / PR 上不跑 `npm run check`，也不新增 `ci.yml`、矩阵、缓存之类的流水线；新增验证手段一律落到本地脚本。门禁入口只有 `npm run check` 一个（`check:fast` 是它最前面的三项：语法预检 + 路径卫生 + 风格检查，专给本地钩子用），新测试挂进 `check` 或写进 `lint.check.mjs` 的 `CHECK_EXCLUDED`。没有 CI 兜底，**"本地没跑"就是"没验证"**，汇报里必须写实际跑了什么。`.githooks/pre-commit` 跑 `check:fast`，一次性启用：`git config core.hooksPath .githooks`（钩子文件随仓库入库，改名/漏挂这类机械错在提交那一刻就被拦住）。`tagged-released.yml`（推 tag 自动发 release）与 `stale.yml`（定时关陈旧 issue）不是 CI，保持原样，别一起删。
+- **不要 GitHub CI**：`.github/workflows/` 里不放任何跑检查的 workflow，push / PR 上不跑 `npm run check`，也不新增 `ci.yml`、矩阵、缓存之类的流水线；新增验证手段一律落到本地脚本。门禁入口只有 `npm run check` 一个（`check:fast` 是它最前面的三项：语法预检 + 路径卫生 + 风格检查，专给本地钩子用），新测试挂进 `check` 或写进 `lint.check.mjs` 的 `CHECK_EXCLUDED`。没有 CI 兜底，**"本地没跑"就是"没验证"**，汇报里必须写实际跑了什么。`.githooks/pre-commit` 执行 `check:fast` 的检查并核对暂存清单引用的测试文件，一次性启用：`git config core.hooksPath .githooks`（钩子文件随仓库入库，改名/漏挂这类机械错在提交那一刻就被拦住）。`tagged-released.yml`（推 tag 自动发 release）与 `stale.yml`（定时关陈旧 issue）不是 CI，保持原样，别一起删。
 - **一切需要结果的子 agent（含评审两轴与调研）一律前台派生，不要用 `run_in_background`；两轴评审还要在同一条消息里并发派出**（两次调用一次发出）——等一轴回来再派另一轴等于白等一轮。后台派生会把它变成"自动团队"成员：出生即可能被停止（运行时日志原文 “spawned after team cancel and was paused”）；当轮没有受支持的取回通道（`TaskOutput` 拒绝等团队成员），被终止（终态）后又**跳过完成通知**，结果必然丢失——评审与调研共 3 次实测无一存活。真正的后台并行是**任务粒度**（侧边栏多任务 /「保存到工作空间」多 Agent 协作），不是会话内子 agent。机制与一手证据见[本仓调查记录](.scratch/group-notice-todo/research.md)。
-- **本机是 Windows：文件读取、搜索、列目录一律走专用工具**（`Read` / `Grep` / `Glob` / `Edit` / `Write`），不用 Bash 的 `sed` / `awk` / `cat` / `head` / `tail` / `grep -r` / `find` 代劳；复杂内联 `node -e` / `python -c` 先落临时脚本再执行。Git Bash 下对大目录递归 `grep` 会超时——实测 `.workbuddy` 全盘搜索三次全被 SIGTERM，换 `Grep` 工具三次全一次命中。**含本机用户名的绝对路径不写进任何产出**（文档、注释、命令、回复都不出现）——一律用 `~` / `%LOCALAPPDATA%` / 相对路径代替；护栏为 `test/pathLeak.check.mjs`（随 `npm run check` 执行）。
-- **本机 git 与长输出**：`git rev-parse --short` 只接受单参数（多参数报 `Needed a single revision`）；`git grep` 无 `--branches` / `--remotes`（逐 ref 循环查）；全仓搜索排除 `server/static`（打包产物）；对比新生成文件用 `--ignore-cr-at-eol`；长输出先落日志再取尾部（超限存档读不回），日志落 `.gitignore` 里的 `temp/`（它被忽略，新克隆里不存在，先 `mkdir -p temp`）——`Read` 能直接打开，Git Bash 的 `/tmp` 映射到别处、`Read` 打不开只能退回 `cat`，**判成败用 `(cmd > log 2>&1; echo EXIT=$?)`，不要接 `tail` / `grep` 管道**——退出码会变成后者的，`grep` 无匹配还会给出假的失败；`ref:path` 形式的参数（`git show` / `cat-file` / `ls-tree` / `diff`）先加 `MSYS_NO_PATHCONV=1`——不设时 Git Bash 的路径转换会改写参数，`show` 报 ambiguous argument，`cat-file -e` 这类探测还会给出假的「不存在」；结论是否定或异常时先怀疑它。
+- **Windows** 固定使用 PowerShell，搜索与列文件用 `rg`，读取用 Node UTF-8，临时代码用单引号 here-string。产出禁止含本机用户名的绝对路径。[Git、长输出、临时脚本与排障](docs/agent-guides/windows.md)。
+- **工作区保护** 开工先记录 `git status --porcelain` 与 `git diff --name-only`。遇到基线外非本次操作产生的改动，停下询问。仅回滚本次明确修改的内容，禁止用 `git restore`、格式化或换行归一化处理意外改动。
 
 ## 运行环境与入口
 
@@ -91,7 +91,7 @@ single-context: one root `GLOSSARY.md` plus ADRs under `docs/adr/`. See `docs/ag
 4. 记录实际结果和未验证的限制。已确认无关的既有失败记录即可，不反复验证；未验证不得宣称完成。
 
 - 不为覆盖率扩大任务，不测未触及的稳定路径，不重复语言/标准库保证。mock 只模拟依赖边界，被测逻辑必须执行生产代码。
-- **测试与检查一律后台跑**（Bash 的 `run_in_background: true`），结果从完成通知里取；前台等着只会白占一轮，长套件还容易撞超时。变异验证同理——先把改动备份到临时目录再改，还原用备份覆盖，**不要用 `git checkout --` 还原**：它会连未提交的真实改动一起冲掉（已踩过）。
+- **测试与检查一律后台跑**，结果从完成通知里取；前台等着只会白占一轮，长套件还容易撞超时。变异验证同理——先把改动备份到临时目录再改，还原用备份覆盖，**不要用 `git checkout --` 还原**：它会连未提交的真实改动一起冲掉（已踩过）。
 - 不默认增加变异测试、源码文本守卫、重复桩/真实链路测试、全组合矩阵或大规模端到端测试。源码守卫只用于必要静态约束，不能冒充行为测试；变异仅用于反复发生或难以判断覆盖有效性的高风险问题，或用户明确要求。
 - 测试脚本清单以 `package.json` 和磁盘实际文件为准，不保留缺失路径：与存在文件混跑时缺失路径可能被静默忽略。不要恢复历史 `chain*.test.mjs`，不用固定用例数证明覆盖。
 - 常用入口：`npm run check`（全仓语法预检 + 路径卫生 + 快套件，**唯一门禁入口**，本仓不上 CI）；其余专项套件与慢测试按 `package.json` 的 `scripts`（`test:*`）选用，清单不在文档里复述——新增脚本时不必回头改这里。
